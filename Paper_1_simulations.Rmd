@@ -1,0 +1,505 @@
+---
+title: "Paper 1 (EXTEND PPE): calibration and simulations"
+output: html_document
+---
+<!--
+Runs the parameter calibration and every simulation behind the Paper 1 figures,
+and writes the results to OUT_DIR. Paper_1_figures.Rmd then loads them and draws
+the figures. All functions live in paper1_functions.R (sourced in `setup`).
+
+INPUTS (in CACHE_DIR): events_dt2_published.RDS (old event log, EVENTS_FILE),
+obs_timepoints.RDS and contamination_data.RDS (observed swabs). events_dt2.RDS
+(reordered event log) only if you switch EVENTS_FILE.
+DATES: the files carry different, arbitrary date stamps. Event and swab clock times
+are put on one reference date at load (after checking no record crosses midnight);
+extended 8/12 h shifts run past midnight onto the next date, and all elapsed times
+are computed from full date-times.
+
+OUTPUTS (in OUT_DIR):
+  obs_contamination_data.RDS  observed data as used here     -> eFigure 8
+  pars.RDS, parameter_ga_ensemble.RDS, ga_runs.RDS           (calibration)
+  all_sims.RDS, all_sims_cl.RDS, all_preds.RDS, all_preds_cl.RDS -> Fig 3, Fig 4, eFig 8
+  efig10_11_prevalence.RDS                                   -> eFigures 10, 11
+  p1_combined_res.RDS (Scenario 1), p1_combined_res_cl.RDS (Scenario 2) -> eFigure 9
+  p1_combined_res_published_rerun.RDS (optional, section E.1)
+
+CORRECTIONS INCLUDED (see tasks/paper1_code_review_concerns.md):
+  * events matched to swabs on time of day (last event at or before the swab);
+  * calibration on the raw event log; states "clean"/"contaminated" throughout;
+  * one master seed (SEED = 20261120): set.seed() before every stochastic block,
+    ga(seed = ...), common random numbers inside the objectives;
+  * cohort-specific kernel in mutate_action();
+  * a site/time point with no swab result is NA, not "clean"; blank swab times are missing;
+  * reuse PPE re-contaminates during wear (Bug-1 fix); Sobol' restored and seeded.
+NOT INCLUDED FOR NOW: the corrections to recorded swab times (OBS_TIME_CORRECTIONS,
+17 entries).
+
+Run time: calibration is many hours (GA 10 x up to 500 generations, then
+L-BFGS-B with 1000 simulations per evaluation); Sobol' is hours. The RUN_* flags
+let you run the sections in separate sessions; outputs accumulate in OUT_DIR.
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+## ---- paths (EDIT THESE FOR YOUR MACHINE) ---------------------------------
+PROJECT_ROOT <- "S:/EXTEND-PPE-Study-main"       # repo root (holds paper1_functions.R)
+CACHE_DIR    <- PROJECT_ROOT                     # input data (*.RDS listed above)
+OUT_DIR      <- file.path(PROJECT_ROOT, "output") # everything this file creates
+dir.create(OUT_DIR, showWarnings = FALSE)
+
+source(file.path(PROJECT_ROOT, "paper1_functions.R"))
+
+## ---- what to run -----------------------------------------------------------
+RUN_CALIBRATION     <- TRUE   # GA + L-BFGS-B -> pars.RDS (if FALSE, pars.RDS from an earlier run of this file is used)
+RUN_BASE            <- TRUE   # Scenario 1/2 runs -> all_sims*, all_preds*
+RUN_EXTEND          <- TRUE   # 8 h / 12 h shifts -> efig10_11_prevalence.RDS
+RUN_SOBOL           <- TRUE   # Sobol' indices, Scenarios 1 and 2
+
+EVENTS_FILE <- "events_dt2.RDS"  # old event table (as used for the published fit);
+                                           # "events_dt2.RDS" = reordered table (HH after glove removal)
+N_REPS <- 1000                        # replicates per scenario in section C
+
+## ---- seeds -------------------------------------------------------------------
+SEED       <- 20261120L      # master seed
+SOBOL_SEED <- SEED           # Sobol' base seed
+PUBLISHED_SOBOL_SEED <- 20240924L   # only for the published replay (E.1)
+RNGkind("L'Ecuyer-CMRG")     # parallel-safe generator; future.seed derives streams from it
+set.seed(SEED)
+```
+
+## A. Inputs
+
+```{r inputs}
+events_dt2 <- readRDS(file.path(CACHE_DIR, EVENTS_FILE))
+# Every record must lie within one day; then its clock times go on the common
+# reference date (paper1_functions.R, "Dates"). Elapsed times are unchanged.
+check_one_day(events_dt2)
+events_dt2[, Time := clock_on_ref_date(Time)]
+
+obs_data           <- load_obs_data(events_dt2, cache_dir = CACHE_DIR)
+obs_timepoints     <- obs_data$obs_timepoints
+contamination_data <- obs_data$contamination_data
+# swab keys shared by the calibration and the validation runs
+obs_long <- unique(contamination_data[!is.na(obs_time), .(record_id, cohort, timepoint, obs_time)])
+saveRDS(contamination_data, file.path(OUT_DIR, "obs_contamination_data.RDS"))
+```
+
+## B. Parameter calibration  *(`RUN_CALIBRATION`)*
+
+Genetic algorithm (10 runs, 20 simulations per evaluation), then L-BFGS-B from
+each GA solution (1000 simulations per evaluation). The best L-BFGS-B result
+becomes `pars`.
+
+```{r calibration_GA, eval=RUN_CALIBRATION}
+events_fit <- copy(events_dt2)       # raw event log
+param_min  <- c(0, 0, 0, 0)          # p_PPE, p_Self, p_cross, r_T
+param_max  <- c(1, 1, 1, 0.02)
+
+timepoint_contamination <- copy(contamination_data)
+obs_counts <- prep_obs_counts(timepoint_contamination)
+setkey(obs_counts, cohort, body_part, timepoint)
+obs_keys <- obs_long
+
+n_sims_ga <- 20
+
+# With parallel = TRUE, ga() is reproducible from `seed` only if doRNG is installed.
+if (!requireNamespace("doRNG", quietly = TRUE))
+  stop("Install the doRNG package (install.packages('doRNG')) so the GA runs are reproducible.")
+library(GA)
+library(doParallel)
+
+best_params_ga <- list()
+min_nll_ga <- list()
+for (i_vec in seq(1,10)) {
+  # Fix 3: reproducible GA. With parallel = TRUE, `seed` needs the doRNG package.
+  ga_result <- ga(
+    type = "real-valued",      # Since parameters are continuous (real numbers)
+    fitness = fitness_function, # The function to maximize (-NLL)
+    lower = param_min,           # Minimum values for each parameter
+    upper = param_max,           # Maximum values for each parameter
+    popSize = 50,              # Number of solutions in each generation
+    maxiter = 500,             # Number of generations to run
+    run = 100,                 # Number of generations without improvement before stopping
+    pcrossover = 0.4,          # Probability of crossover (80% is common)
+    pmutation = 0.6,           # Probability of mutation (10% is common)
+    optim = FALSE,              # Final local optimization on the best solution
+    #suggestions = pars,        # <--- (Optional) Seed the population with your best L-BFGS-B starting points
+    parallel = TRUE,
+    seed = SEED + 100L + i_vec
+  )
+  
+  # The best set of parameters found (@solution can have >1 row when tied)
+  best_params_ga[[paste0("run",i_vec)]] <- ga_result@solution[1, ]
+  min_nll_ga[[paste0("run",i_vec)]] <- -ga_result@fitnessValue
+}
+saveRDS(list(best_params_ga = best_params_ga, min_nll_ga = min_nll_ga),
+        file.path(OUT_DIR, "ga_runs.RDS"))
+```
+
+```{r calibration_LBFGSB, eval=RUN_CALIBRATION}
+# Run estimation
+n_starts = 10
+n_sims = 1000
+results_list <- list()
+setDTthreads(1)
+for (i in 1:n_starts) {
+  # plain named numeric vector (GA @solution is a 1-row matrix, which gave
+  # pars.RDS an odd matrix-with-names structure)
+  initial_params <- setNames(as.numeric(best_params_ga[[paste0("run",i)]]),
+                             c("ppecontam_prob", "selfcontam_prob", "cross_contam_prob", "transfer_rate"))
+  tryCatch({
+    result <- parameter_estimation_tp(
+      events_dt = events_fit,               # Fix 2: raw event log
+      timepoint_contamination = contamination_data,
+      n_sims = n_sims,
+      initial_params = initial_params
+    )
+    results_list[[i]] <- result
+  }, error = function(e) {
+    warning(sprintf("Optimization run %d failed: %s", i, e$message))
+  })
+}
+
+results_list <- Filter(Negate(is.null), results_list)   # failed starts leave NULL holes
+if (length(results_list) == 0) stop("No output from parameter estimation")
+best_result_index <- which.min(sapply(results_list, function(r) r$best_loss))
+estimation_results <- results_list[[best_result_index]]
+#estimation_results <- parameter_estimation_tp(events_dt2, contamination_data, n_sims = 1000)
+cat("Best parameters found:\n")
+cat("PPE contamination probability:", estimation_results$best_params[1], "\n")
+cat("Self contamination probability:", estimation_results$best_params[2], "\n")
+cat("Cross contamination probability:", estimation_results$best_params[3], "\n")
+cat("Transfer rate:", estimation_results$best_params[4], "\n")
+cat("Best loss:", estimation_results$best_loss, "\n")
+
+pars <- setNames(as.numeric(estimation_results$best_params),
+                 c("p", "s", "cross_prob", "transfer_rate"))
+saveRDS(pars, file.path(OUT_DIR, "pars.RDS"))
+
+# Extract all converged parameter sets from the GA multistart runs for downstream
+all_pars <- rbindlist(lapply(results_list, function(r)
+  as.data.table(as.list(setNames(as.numeric(r$best_params),
+                                 c("p", "s", "cross_prob", "transfer_rate"))))
+))
+saveRDS(all_pars, file.path(OUT_DIR, "parameter_ga_ensemble.RDS"))
+```
+
+```{r pars}
+if (!RUN_CALIBRATION) pars <- readRDS(file.path(OUT_DIR, "pars.RDS"))  # from an earlier run of section B
+pars <- setNames(as.numeric(pars), c("p", "s", "cross_prob", "transfer_rate"))
+pars
+```
+
+## C. Base simulations, Scenarios 1 and 2  *(`RUN_BASE`)*
+
+Scenario 1: contaminated mask and eye protection at the start (as observed).
+Scenario 2: clean PPE, environment contaminated with probability 0.5.
+`all_sims*` hold every event (Figures 3, 4); `all_preds*` hold the state at each swab (eFigure 8).
+
+```{r sim_run_base, eval=RUN_BASE}
+n_reps <- N_REPS
+
+plan(multisession, workers = availableCores())
+set.seed(SEED + 11L)
+all_sims <- rbindlist(
+  future_lapply(1:n_reps, function(i) {
+    simulate_flags(pars["p"], pars["s"], pars["cross_prob"], pars["transfer_rate"], events_dt2, "study")[, run := i]
+  }, future.seed = TRUE)
+)
+
+set.seed(SEED + 12L)
+all_preds <- rbindlist(
+  future_lapply(1:n_reps, function(i) {
+    simulate_flags_1(pars["p"], pars["s"], pars["cross_prob"], pars["transfer_rate"], events_dt2, "study")[, run := i]
+  }, future.seed = TRUE)
+)
+pred_prob_env <- all_preds[, .(
+  pred_hands_prob = mean(pred_hands),
+  pred_wrist_prob = mean(pred_wrist),
+  pred_face_prob = mean(pred_face),
+  pred_body_prob = mean(pred_body),
+  pred_mask_prob = mean(pred_mask),
+  pred_eyeprot_prob = mean(pred_eyeprot),
+  pred_glove_prob = mean(pred_glove),
+  pred_gown_prob = mean(pred_gown)
+), by=.(record_id, cohort, obs_time)]
+events_dt_cl <- copy(events_dt2)
+n_reps <- N_REPS
+
+# Calculate time in minutes for both events and observations
+events_dt_cl[, event_min := hour(hms(as.ITime(Time))) * 60 + minute(hms(as.ITime(Time)))]
+# Handle any missing time values
+events_dt_cl[is.na(event_min), event_min := 0]
+
+plan(multisession, workers = availableCores() - 1)
+set.seed(SEED + 13L)
+all_sims_cl <- rbindlist(
+  future_lapply(1:n_reps, function(i) {
+    simulate_flags_cl(pars["p"], pars["s"], pars["cross_prob"], 
+                      pars["transfer_rate"], events_dt_cl, "none")[, run := i]
+  }, future.seed = TRUE)
+)
+set.seed(SEED + 14L)
+all_preds_cl <- rbindlist(
+  future_lapply(1:n_reps, function(i) {
+    simulate_flags_cl_1(pars["p"], pars["s"], pars["cross_prob"], 
+                        pars["transfer_rate"], events_dt_cl, "none")[, run := i]
+  }, future.seed = TRUE)
+)
+plan(sequential)
+pred_prob_env_cl <- all_preds_cl[, .(
+  pred_hands_prob = mean(pred_hands),
+  pred_wrist_prob = mean(pred_wrist),
+  pred_face_prob = mean(pred_face),
+  pred_body_prob = mean(pred_body),
+  pred_mask_prob = mean(pred_mask),
+  pred_eyeprot_prob = mean(pred_eyeprot),
+  pred_glove_prob = mean(pred_glove),
+  pred_gown_prob = mean(pred_gown)
+), by=.(record_id, cohort, obs_time)]
+
+plan(sequential)
+saveRDS(all_sims,     file.path(OUT_DIR, "all_sims.RDS"))
+saveRDS(all_preds,    file.path(OUT_DIR, "all_preds.RDS"))
+saveRDS(all_sims_cl,  file.path(OUT_DIR, "all_sims_cl.RDS"))
+saveRDS(all_preds_cl, file.path(OUT_DIR, "all_preds_cl.RDS"))
+```
+
+## D. Extension to 8 h and 12 h shifts  *(`RUN_EXTEND`)*
+
+Tiles each shift out to 8 h and 12 h with the fitted action kernels, re-simulates,
+and summarises hourly prevalence: `summ8`/`summ12` (Scenario 1) and
+`summ8CL`/`summ12CL` (Scenario 2), for eFigures 10 and 11.
+
+```{r sim_extend, eval=RUN_EXTEND}
+events_dt8 <- list()
+events_dt12 <- list()
+
+plan(multisession, workers = availableCores()-2)
+
+set.seed(SEED + 15L)
+events_dt8 <- future_lapply(seq_len(1000), function(i) {
+  setDTthreads(1)
+  extended_dt <- extend_by_tiling_with_kernels(events_dt2, horizon_hours = 8,
+                                               mutate_prob = 0.2,
+                                               neutral_cap_mult = 1.1)
+  extended_dt <- ensure_sorted(extended_dt)
+  extended_dt[, donning_sequence := na.omit(donning_sequence)[1], by = record_id]
+  extended_dt[, doffing_sequence := na.omit(doffing_sequence)[1], by = record_id]
+  extended_dt[, PPE := sub("_.*", "", Action)]
+  extended_dt <- extended_dt[, !duplicated(names(extended_dt)), with = FALSE ]
+  compute_composite_states(extended_dt,
+                           ppecontam_prob = pars[["p"]],
+                           selfcontam_prob = pars[["s"]],
+                           cross_contam_prob = pars[["cross_prob"]],
+                           transfer_rate = pars[["transfer_rate"]],
+                           init_mask_contam=TRUE,
+                           init_eyeprot_contam=TRUE)
+}, future.seed=TRUE)
+plan(sequential)
+
+curves8 <- lapply(events_dt8, snapshot_prevalence_by_hour_multi)
+curves8_dt_all <- rbindlist(curves8, idcol = "theta_id")
+curves8_dt_all <- curves8_dt_all[h < 9]
+curves8_dt_all <- cbind(
+  curves8_dt_all,
+  data.table(
+    ppecontam_prob    = pars[["p"]],
+    selfcontam_prob   = pars[["s"]],
+    cross_contam_prob = pars[["cross_prob"]],
+    hh_prob           = 0.8,
+    transfer_rate     = pars[["transfer_rate"]]
+  )
+)
+
+summ8 <- curves8_dt_all[, .(
+  p50 = median(p_contam, na.rm = TRUE),
+  p25 = quantile(p_contam, 0.25, na.rm = TRUE),
+  p75 = quantile(p_contam, 0.75, na.rm = TRUE)
+), by = .(cohort, metric, h)]
+
+summ8$cohort <- factor(summ8$cohort)
+summ8$metric <- factor(
+  summ8$metric,
+  levels = c("hands_contam", "body_contam", "face_contam", "wrist_contam"),
+  labels = c("Hands", "Body", "Face", "Wrists")
+)
+
+###### 12 Hours ####
+plan(multisession, workers = availableCores()-2)
+set.seed(SEED + 16L)
+events_dt12 <- future_lapply(seq_len(1000), function(i) {
+  setDTthreads(1)
+  extended_dt <- extend_by_tiling_with_kernels(events_dt2, horizon_hours = 12,
+                                               mutate_prob = 0.2,
+                                               neutral_cap_mult = 1.1)
+  extended_dt <- ensure_sorted(extended_dt)
+  extended_dt[, donning_sequence := na.omit(donning_sequence)[1], by = record_id]
+  extended_dt[, doffing_sequence := na.omit(doffing_sequence)[1], by = record_id]
+  extended_dt[is.na(PPE), PPE := sub("_.*", "", Action)]
+  extended_dt <- extended_dt[, !duplicated(names(extended_dt)), with = FALSE ]
+  compute_composite_states(extended_dt,
+                           ppecontam_prob = pars[["p"]],
+                           selfcontam_prob = pars[["s"]],
+                           cross_contam_prob = pars[["cross_prob"]],
+                           transfer_rate = pars[["transfer_rate"]],
+                           init_mask_contam=TRUE,
+                           init_eyeprot_contam=TRUE)
+}, future.seed=TRUE)
+plan(sequential)
+
+curves12 <- lapply(events_dt12, snapshot_prevalence_by_hour_multi)
+curves12_dt_all <- rbindlist(curves12, idcol = "theta_id")
+curves12_dt_all <- curves12_dt_all[h < 13]
+curves12_dt_all <- cbind(
+  curves12_dt_all,
+  data.table(
+    ppecontam_prob    = pars[["p"]],
+    selfcontam_prob   = pars[["s"]],
+    cross_contam_prob = pars[["cross_prob"]],
+    hh_prob           = 0.8,
+    transfer_rate     = pars[["transfer_rate"]]
+  )
+)
+
+summ12 <- curves12_dt_all[, .(
+  p50 = median(p_contam, na.rm = TRUE),
+  p25 = quantile(p_contam, 0.25, na.rm = TRUE),
+  p75 = quantile(p_contam, 0.75, na.rm = TRUE)
+), by = .(cohort, metric, h)]
+
+summ12$cohort <- factor(summ12$cohort)
+summ12$metric <- factor(
+  summ12$metric,
+  levels = c("hands_contam", "body_contam", "face_contam", "wrist_contam"),
+  labels = c("Hands", "Body", "Face", "Wrists")
+)
+
+##### Clean Start #####
+events_dt8_cl <- list()
+events_dt12_cl <- list()
+
+plan(multisession, workers = availableCores()-2)
+
+set.seed(SEED + 17L)
+events_dt8_cl <- future_lapply(seq_len(1000), function(i) {
+  setDTthreads(1)
+  extended_dt <- extend_by_tiling_with_kernels(events_dt2, horizon_hours = 8,
+                                               mutate_prob = 0.2,
+                                               neutral_cap_mult = 1.1)
+  extended_dt <- ensure_sorted(extended_dt)
+  extended_dt[, donning_sequence := na.omit(donning_sequence)[1], by = record_id]
+  extended_dt[, doffing_sequence := na.omit(doffing_sequence)[1], by = record_id]
+  extended_dt[, PPE := sub("_.*", "", Action)]
+  
+  extended_dt <- extended_dt[, !duplicated(names(extended_dt)), with = FALSE ]
+  compute_composite_states_env(extended_dt,
+                               ppecontam_prob = pars[["p"]],
+                               selfcontam_prob = pars[["s"]],
+                               cross_contam_prob = pars[["cross_prob"]],
+                               transfer_rate = pars[["transfer_rate"]],
+                               all_clean_start = TRUE)
+}, future.seed=TRUE)
+plan(sequential)
+
+curves8CL <- lapply(events_dt8_cl, snapshot_prevalence_by_hour_multi)
+curves8CL_dt_all <- rbindlist(curves8CL, idcol = "theta_id")
+curves8CL_dt_all <- curves8CL_dt_all[h < 9]
+curves8CL_dt_all <- cbind(
+  curves8CL_dt_all,
+  data.table(
+    ppecontam_prob    = pars[["p"]],
+    selfcontam_prob   = pars[["s"]],
+    cross_contam_prob = pars[["cross_prob"]],
+    hh_prob           = 0.8,
+    transfer_rate     = pars[["transfer_rate"]]
+  )
+)
+
+summ8CL <- curves8CL_dt_all[, .(
+  p50 = median(p_contam, na.rm = TRUE),
+  p25 = quantile(p_contam, 0.25, na.rm = TRUE),
+  p75 = quantile(p_contam, 0.75, na.rm = TRUE)
+), by = .(cohort, metric, h)]
+
+summ8CL$cohort <- factor(summ8CL$cohort)
+summ8CL$metric <- factor(
+  summ8CL$metric,
+  levels = c("hands_contam", "body_contam", "face_contam", "wrist_contam"),
+  labels = c("Hands", "Body", "Face", "Wrists")
+)
+
+###### 12 Hours ####
+plan(multisession, workers = availableCores()-2)
+set.seed(SEED + 18L)
+events_dt12_cl <- future_lapply(seq_len(1000), function(i) {
+  setDTthreads(1)
+  extended_dt <- extend_by_tiling_with_kernels(events_dt2, horizon_hours = 12,
+                                               mutate_prob = 0.2,
+                                               neutral_cap_mult = 1.1)
+  extended_dt <- ensure_sorted(extended_dt)
+  extended_dt[, donning_sequence := na.omit(donning_sequence)[1], by = record_id]
+  extended_dt[, doffing_sequence := na.omit(doffing_sequence)[1], by = record_id]
+  extended_dt[is.na(PPE), PPE := sub("_.*", "", Action)]
+  
+  extended_dt <- extended_dt[, !duplicated(names(extended_dt)), with = FALSE ]
+  compute_composite_states_env(extended_dt,
+                               ppecontam_prob = pars[["p"]],
+                               selfcontam_prob = pars[["s"]],
+                               cross_contam_prob = pars[["cross_prob"]],
+                               transfer_rate = pars[["transfer_rate"]],
+                               all_clean_start = TRUE)
+}, future.seed=TRUE)
+plan(sequential)
+
+curves12CL <- lapply(events_dt12_cl, snapshot_prevalence_by_hour_multi)
+curves12CL_dt_all <- rbindlist(curves12CL, idcol = "theta_id")
+curves12CL_dt_all <- curves12CL_dt_all[h < 13]
+curves12CL_dt_all <- cbind(
+  curves12CL_dt_all,
+  data.table(
+    ppecontam_prob    = pars[["p"]],
+    selfcontam_prob   = pars[["s"]],
+    cross_contam_prob = pars[["cross_prob"]],
+    hh_prob           = 0.8,
+    transfer_rate     = pars[["transfer_rate"]]
+  )
+)
+
+summ12CL <- curves12CL_dt_all[, .(
+  p50 = median(p_contam, na.rm = TRUE),
+  p25 = quantile(p_contam, 0.25, na.rm = TRUE),
+  p75 = quantile(p_contam, 0.75, na.rm = TRUE)
+), by = .(cohort, metric, h)]
+
+summ12CL$cohort <- factor(summ12CL$cohort)
+summ12CL$metric <- factor(
+  summ12CL$metric,
+  levels = c("hands_contam", "body_contam", "face_contam", "wrist_contam"),
+  labels = c("Hands", "Body", "Face", "Wrists")
+)
+
+saveRDS(list(summ8 = summ8, summ8CL = summ8CL, summ12 = summ12, summ12CL = summ12CL),
+        file.path(OUT_DIR, "efig10_11_prevalence.RDS"))
+```
+
+## E. Sobol' sensitivity analysis  *(`RUN_SOBOL`)*
+
+N = 1024 base samples x (5 + 2) = 7168 parameter sets, 10 replicates each, seeded
+per design point and replicate from `SOBOL_SEED` (results do not depend on the
+number of workers). Does not use the calibrated `pars`.
+
+```{r sobol_run, eval=RUN_SOBOL}
+combined_res <- format_sobol(sobol_ccs(events_dt2, N = 1024, R_reps = 10,
+                                           transfer_max = 0.50, base_seed = PUBLISHED_SOBOL_SEED,
+                                           R_boot = 0, scenario = 2L, env_prob = 0.5,
+                                           legacy_published = TRUE))
+saveRDS(combined_res, file.path(OUT_DIR, "p1_combined_res.RDS"))
+```
+
+## Session info
+
+```{r session_info}
+sessionInfo()
+```

@@ -1,0 +1,210 @@
+---
+title: "Paper 1 (EXTEND PPE): figures"
+output: html_document
+---
+<!--
+Draws the paper figures from the outputs of Paper_1_simulations.Rmd (in OUT_DIR).
+Runs no simulation. Functions come from paper1_functions.R.
+
+Figure 3   Simulated incidence counts by group, body site and scenario   (all_sims, all_sims_cl)
+Figure 4   Acquisition counts by event type, by group and scenario      (all_sims, all_sims_cl)
+eFigure 8  Simulated vs observed contamination (violin)                 (all_preds, obs_contamination_data)
+eFigure 9  Per-group Sobol' first-order / total-effect indices          (SOBOL_FILE)
+eFigure 10 Hourly contamination prevalence, 8 h shift (both scenarios)  (efig10_11_prevalence)
+eFigure 11 Hourly contamination prevalence, 12 h shift (both scenarios) (efig10_11_prevalence)
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(ggplot2)
+library(binom)
+
+## ---- paths (EDIT THESE FOR YOUR MACHINE) ---------------------------------
+PROJECT_ROOT <- "S:/EXTEND-PPE-Study-main"         # repo root (holds paper1_functions.R)
+OUT_DIR      <- file.path(PROJECT_ROOT, "output")   # outputs of Paper_1_simulations.Rmd
+FIG_DIR      <- file.path(PROJECT_ROOT, "figures")  # where TIFF figures are written
+dir.create(FIG_DIR, showWarnings = FALSE)
+
+source(file.path(PROJECT_ROOT, "paper1_functions.R"))
+```
+
+## 1. Load the simulation outputs
+
+```{r load_outputs}
+files <- c(all_sims           = "all_sims.RDS",
+           all_sims_cl        = "all_sims_cl.RDS",
+           all_preds          = "all_preds.RDS",
+           contamination_data = "contamination_data.RDS",
+           combined_res       = "p1_combined_res.RDS",
+           prevalence         = "efig10_11_prevalence.RDS")
+
+# Change PROJECT_ROOT to OUT_DIR after running Paper_1_simulations.Rmd
+missing_files <- files[!file.exists(file.path(PROJECT_ROOT, files))]
+#missing_files <- files[!file.exists(file.path(OUT_DIR, files))]
+
+if (length(missing_files))
+  stop("Missing in PROJECT_ROOT: ", paste(missing_files, collapse = ", "),
+       ". Run Paper_1_simulations.Rmd first.")
+for (nm in names(files)) assign(nm, readRDS(file.path(PROJECT_ROOT, files[[nm]])))
+for (nm in names(prevalence)) assign(nm, prevalence[[nm]])   # summ8, summ8CL, summ12, summ12CL
+```
+
+## 2. Figure 3 — Simulated incidence counts
+
+Clean→contaminated transitions per group, body site and scenario.
+
+```{r figure3}
+sim_inc_combined <- rbindlist(list(
+  incidence_counts_sim_cohort(all_sims)[,    type := "Scenario 1 (contaminated start)"],
+  incidence_counts_sim_cohort(all_sims_cl)[, type := "Scenario 2 (clean start)"]
+), use.names = TRUE, fill = TRUE)
+sim_inc_combined <- remap_cohort(sim_inc_combined)
+
+fig3 <- ggplot(sim_inc_combined, aes(x = cohort_new, y = mean_count, fill = type)) +
+  geom_col(width = 0.7, position = position_dodge(width = 0.8)) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.25, position = position_dodge(width = 0.8)) +
+  facet_wrap(site ~ .) +
+  scale_fill_manual(values = c("Scenario 1 (contaminated start)" = "#D55E00",
+                               "Scenario 2 (clean start)"        = "#0072B2"), name = NULL) +
+  labs(x = "Group Number", y = "Incidence Count", title = "Simulated Incidence Counts",
+       subtitle = "Bars: Mean across runs; Whiskers: 95% empirical quantiles") +
+  theme_minimal(base_size = 12) + theme(legend.position = "top")
+
+print(fig3)
+ggsave(file.path(FIG_DIR, "cohort_incidence_comb.tiff"), fig3,
+       width = 24, height = 18, units = "cm", dpi = 1200, bg = "white", compression = "lzw")
+```
+
+## 3. Figure 4 — Acquisition counts by event type
+
+Mean clean→contaminated transitions per shift, attributed to the event on which
+each transition occurred, pooled across body sites.
+
+```{r figure4}
+att <- rbindlist(list(attribution(all_sims,    "Contaminated PPE start"),
+                      attribution(all_sims_cl, "Clean PPE start")))
+att_j <- merge(att, att[, .(total = sum(attributed)), by = .(scenario, cohort, site, run)],
+               by = c("scenario","cohort","site","run"))
+att_pool_coh <- att_j[, .(attributed = sum(attributed)), by = .(scenario, cohort, site, etype)]
+att_pool_coh <- remap_cohort(att_pool_coh)
+att_pool_coh[, scen_short := factor(fifelse(scenario == "Contaminated PPE start", "S1", "S2"),
+                                    levels = c("S1","S2"))]
+n_runs    <- att_j[, .(n_runs = uniqueN(run)), by = scenario]
+att_etype <- att_pool_coh[, .(attributed = sum(attributed)),
+                          by = .(scenario, cohort_new, scen_short, etype)]
+att_etype <- merge(att_etype, n_runs, by = "scenario")
+att_etype[, mean_count := attributed / n_runs]
+att_etype[, scen_lab := factor(scen_short, levels = c("S1","S2"),
+                               labels = c("Scenario 1 (contaminated start)", "Scenario 2 (clean start)"))]
+
+fig4 <- ggplot(att_etype,
+               aes(x = factor(etype, levels = ETYPE_LEVELS), y = mean_count, fill = scen_lab)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  facet_wrap(~ cohort_new, nrow = 2, labeller = as_labeller(function(x) paste("Group", x))) +
+  scale_x_discrete(labels = ETYPE_LABELS) +
+  scale_fill_manual(values = c("Scenario 1 (contaminated start)" = "#D55E00",
+                               "Scenario 2 (clean start)"        = "#0072B2"), name = NULL) +
+  labs(title = "Acquisition counts by event type",
+       subtitle = "Mean clean->contaminated transitions per shift, by event type and scenario (pooled across body sites)",
+       x = "Event type", y = "Mean acquisitions per shift") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top")
+
+print(fig4)
+ggsave(file.path(FIG_DIR, "acquisition_counts_cohort.tiff"), fig4,
+       width = 26, height = 18, units = "cm", dpi = 1200, bg = "white", compression = "lzw")
+```
+
+## 4. eFigure 8 — Simulated vs observed (violin)
+
+```{r efig8_violin}
+body_part_cols <- c("hands","wrists","face","body")
+obs_counts <- rbindlist(lapply(body_part_cols, function(part_name) {
+  col <- paste0(part_name, "_contam")
+  # Fix 5/6: denominator = observations with a result (same rule as the fit)
+  contamination_data[!is.na(get(col)),
+                     .(contaminated = sum(get(col) == 1L), n = .N),
+                     by = .(cohort, timepoint)][, body_part := part_name]
+}), use.names = TRUE)[, probability := contaminated / n][]
+ci <- binom.confint(obs_counts$contaminated, obs_counts$n, methods = "wilson")[, c("lower","upper")]
+obs_counts[, `:=`(lower = ci$lower, upper = ci$upper)]
+
+sim_summary <- prepare_simulated_data(all_preds)[
+  , .(contamination_rate = mean(contamination_prob)),
+  by = .(cohort, timepoint, body_part, run)]
+sim_summary <- remap_cohort(sim_summary); obs_counts <- remap_cohort(obs_counts)
+
+efig8 <- ggplot() +
+  geom_violin(data = sim_summary,
+              aes(x = body_part, y = contamination_rate, fill = body_part), alpha = 0.5) +
+  geom_point(data = obs_counts, aes(x = body_part, y = probability), color = "red", size = 2) +
+  geom_errorbar(data = obs_counts,
+                aes(x = body_part, y = probability, ymin = lower, ymax = upper),
+                width = 0.2, color = "red") +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray40") +
+  facet_grid(timepoint ~ cohort_new) +
+  labs(x = "Body Part", y = "Contamination Probability",
+       title = "Simulated vs Observed (with 95% CI) by Group",
+       subtitle = "Violins = simulation; red dots+bars = observed") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  coord_cartesian(ylim = c(0, 1))
+
+print(efig8)
+ggsave(file.path(FIG_DIR, "efig8_violin.tiff"), efig8,
+       width = 26, height = 18, units = "cm", dpi = 1200, bg = "white", compression = "lzw")
+```
+
+## 5. eFigure 9 — Per-group Sobol' indices
+
+```{r efig9_sobol}
+cr <- as.data.table(copy(combined_res))
+lab <- c(ppecontam_prob = "p[PPE]", p_ppe = "p[PPE]", pppe = "p[PPE]", p = "p[PPE]",
+         selfcontam_prob = "p[Self]", p_self = "p[Self]", pself = "p[Self]", s = "p[Self]",
+         cross_contam_prob = "p[cross]", p_cross = "p[cross]", pcross = "p[cross]", cross_prob = "p[cross]",
+         hh_prob = "p[HH]", p_hh = "p[HH]", phh = "p[HH]",
+         transfer_rate = "r[T]", r_t = "r[T]", rt = "r[T]", r_T = "r[T]", env_prob = "p[env]")
+key <- tolower(as.character(cr$parameters))
+cr[, plab := fifelse(key %in% names(lab), lab[key], as.character(parameters))]
+ord <- c("p[PPE]","p[Self]","p[cross]","p[HH]","r[T]","p[env]")
+cr[, plab := factor(plab, levels = intersect(ord, unique(plab)))]
+glab <- c("1 Single-use surgical","2 Single-use N95","3 Ext. use no re-use surgical",
+          "4 Ext. use no re-use N95","5 Ext. use + re-use surgical","6 Ext. use + re-use N95")
+cr[, group := factor(glab[as.integer(as.character(cohort_new))], levels = glab)]
+cr[, sensitivity := factor(sensitivity, levels = c("Si","Ti"),
+                           labels = c("First-order (Si)", "Total-effect (Ti)"))]
+
+efig9 <- ggplot(cr, aes(plab, original, fill = group)) +
+  geom_col(position = position_dodge(width = .8), width = .72) +
+  { if (all(c("low.ci","high.ci") %in% names(cr)) && is.numeric(cr$low.ci) && any(!is.na(cr$low.ci)))
+    geom_errorbar(aes(ymin = pmax(low.ci, 0), ymax = high.ci),
+                  position = position_dodge(width = .8), width = .25,
+                  linewidth = .3, colour = "grey30") } +
+  facet_grid(sensitivity ~ metric) +
+  scale_x_discrete(labels = function(x) parse(text = x)) +
+  scale_fill_manual(values = pal6, name = "PPE strategy (group)") +
+  labs(x = "Model parameter", y = "Sobol' sensitivity index",
+       title = "Per-group Sobol' sensitivity indices") +
+  theme_minimal(base_size = 14) +
+  theme(axis.text.x = element_text(size = 12), strip.text = element_text(size = 13, face = "bold"),
+        legend.position = "bottom", panel.grid.major.x = element_blank())
+
+print(efig9)
+ggsave(file.path(FIG_DIR, "efig9_sobol.tiff"), efig9,
+       width = 30, height = 17, units = "cm", dpi = 1200, bg = "white", compression = "lzw")
+```
+
+## 6–7. eFigures 10 & 11 — Hourly prevalence (8 h and 12 h)
+
+```{r efig10_11_prevalence}
+efig10 <- build_prevalence(summ8, summ8CL,
+                           "Hourly Contamination Prevalence by Group and Metric (8 h)")
+print(efig10)
+ggsave(file.path(FIG_DIR, "Median_IQR_8hr_combined.tiff"), efig10,
+       width = 17.2, height = 20, units = "cm", dpi = 1200, bg = "white", compression = "lzw")
+
+efig11 <- build_prevalence(summ12, summ12CL,
+                           "Hourly Contamination Prevalence by Group and Metric (12 h)")
+print(efig11)
+ggsave(file.path(FIG_DIR, "Median_IQR_12hr_combined.tiff"), efig11,
+       width = 17.2, height = 20, units = "cm", dpi = 1200, bg = "white", compression = "lzw")
+```
